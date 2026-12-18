@@ -34,6 +34,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/admin"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/credentials/xds"
 	"google.golang.org/grpc/grpclog"
@@ -285,6 +286,102 @@ func (s *statsService) GetClientAccumulatedStats(context.Context, *testpb.LoadBa
 
 type configureService struct {
 	testgrpc.UnimplementedXdsUpdateClientConfigureServiceServer
+	clients []testgrpc.TestServiceClient
+}
+
+func appendMatchingMetadata(dst []*testpb.LoadBalancerStatsResponse_MetadataEntry, md metadata.MD, mdType testpb.LoadBalancerStatsResponse_MetadataType, includeAll bool, wantedKeys map[string]bool) []*testpb.LoadBalancerStatsResponse_MetadataEntry {
+	for k, vals := range md {
+		if !includeAll && !wantedKeys[strings.ToLower(k)] {
+			continue
+		}
+		for _, v := range vals {
+			dst = append(dst, &testpb.LoadBalancerStatsResponse_MetadataEntry{
+				Key:   k,
+				Value: v,
+				Type:  mdType,
+			})
+		}
+	}
+	return dst
+}
+
+func (s *configureService) SendRpc(ctx context.Context, in *testpb.SendRpcRequest) (*testpb.SendRpcResponse, error) {
+	chIdx := int(in.GetChannelIndex())
+	if chIdx < 0 || chIdx >= len(s.clients) {
+		return nil, status.Errorf(codes.InvalidArgument, "channel_index %d out of range [0, %d)", chIdx, len(s.clients))
+	}
+	c := s.clients[chIdx]
+
+	timeout := *rpcTimeout
+	if in.GetTimeoutMs() > 0 {
+		timeout = time.Duration(in.GetTimeoutMs()) * time.Millisecond
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if reqMD := in.GetRequestMetadata(); len(reqMD) > 0 {
+		pairs := make([]string, 0, len(reqMD)*2)
+		for _, entry := range reqMD {
+			pairs = append(pairs, entry.GetKey(), entry.GetValue())
+		}
+		rpcCtx = metadata.NewOutgoingContext(rpcCtx, metadata.Pairs(pairs...))
+	}
+
+	var (
+		header     metadata.MD
+		trailer    metadata.MD
+		simpleResp *testpb.SimpleResponse
+		err        error
+	)
+	start := time.Now()
+	switch in.GetRpcType() {
+	case testpb.ClientConfigureRequest_UNARY_CALL:
+		sr := &testpb.SimpleRequest{FillServerId: true}
+		if sz := in.GetRequestPayloadSize(); sz > 0 {
+			sr.Payload = &testpb.Payload{Body: make([]byte, sz)}
+		}
+		if sz := in.GetResponsePayloadSize(); sz > 0 {
+			sr.ResponseSize = sz
+		}
+		simpleResp, err = c.UnaryCall(rpcCtx, sr, grpc.Header(&header), grpc.Trailer(&trailer))
+	case testpb.ClientConfigureRequest_EMPTY_CALL:
+		_, err = c.EmptyCall(rpcCtx, &testpb.Empty{}, grpc.Header(&header), grpc.Trailer(&trailer))
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unsupported RPC type: %v", in.GetRpcType())
+	}
+	latencyMs := time.Since(start).Milliseconds()
+
+	st := status.Convert(err)
+	resp := &testpb.SendRpcResponse{
+		StatusCode:    int32(st.Code()),
+		StatusMessage: st.Message(),
+		LatencyMs:     latencyMs,
+	}
+	if simpleResp != nil {
+		resp.Peer = simpleResp.GetHostname()
+		resp.ServerId = simpleResp.GetServerId()
+		resp.ResponsePayloadSize = int32(len(simpleResp.GetPayload().GetBody()))
+	}
+	if hosts := header["hostname"]; len(hosts) > 0 {
+		resp.Peer = hosts[0]
+	}
+
+	if keys := in.GetResponseMetadataKeys(); len(keys) > 0 {
+		includeAll := false
+		wanted := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			k = strings.ToLower(strings.TrimSpace(k))
+			if k == "*" {
+				includeAll = true
+			} else if k != "" {
+				wanted[k] = true
+			}
+		}
+		resp.ResponseMetadata = appendMatchingMetadata(resp.ResponseMetadata, header, testpb.LoadBalancerStatsResponse_INITIAL, includeAll, wanted)
+		resp.ResponseMetadata = appendMatchingMetadata(resp.ResponseMetadata, trailer, testpb.LoadBalancerStatsResponse_TRAILING, includeAll, wanted)
+	}
+
+	return resp, nil
 }
 
 func (s *configureService) Configure(_ context.Context, in *testpb.ClientConfigureRequest) (*testpb.ClientConfigureResponse, error) {
@@ -410,21 +507,9 @@ func main() {
 
 	rpcCfgs.Store(parseRPCMetadata(*rpcMetadata, parseRPCTypes(*rpc)))
 
-	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *statsPort))
-	if err != nil {
-		logger.Fatalf("failed to listen: %v", err)
+	if *qps < 0 {
+		logger.Fatalf("invalid qps %d: must be >= 0", *qps)
 	}
-	s := grpc.NewServer()
-	defer s.Stop()
-	testgrpc.RegisterLoadBalancerStatsServiceServer(s, &statsService{})
-	testgrpc.RegisterXdsUpdateClientConfigureServiceServer(s, &configureService{})
-	reflection.Register(s)
-	cleanup, err := admin.Register(s)
-	if err != nil {
-		logger.Fatalf("Failed to register admin: %v", err)
-	}
-	defer cleanup()
-	go s.Serve(lis)
 
 	creds := insecure.NewCredentials()
 	if *secureMode {
@@ -442,8 +527,36 @@ func main() {
 			logger.Fatalf("grpc.NewClient(%q) = %v", *server, err)
 		}
 		defer conn.Close()
+		if *qps == 0 {
+			// Eagerly initiate connection setup when background QPS traffic is disabled.
+			conn.Connect()
+		}
 		clients[i] = testgrpc.NewTestServiceClient(conn)
 	}
+
+	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *statsPort))
+	if err != nil {
+		logger.Fatalf("failed to listen: %v", err)
+	}
+	s := grpc.NewServer()
+	defer s.Stop()
+	testgrpc.RegisterLoadBalancerStatsServiceServer(s, &statsService{})
+	testgrpc.RegisterXdsUpdateClientConfigureServiceServer(s, &configureService{clients: clients})
+	reflection.Register(s)
+	cleanup, err := admin.Register(s)
+	if err != nil {
+		logger.Fatalf("Failed to register admin: %v", err)
+	}
+	defer cleanup()
+
+	if *qps == 0 {
+		if err := s.Serve(lis); err != nil {
+			logger.Fatalf("failed to serve: %v", err)
+		}
+		return
+	}
+
+	go s.Serve(lis)
 	ticker := time.NewTicker(time.Second / time.Duration(*qps**numChannels))
 	defer ticker.Stop()
 	sendRPCs(clients, ticker)
