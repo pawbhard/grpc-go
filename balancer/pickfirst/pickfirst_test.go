@@ -374,3 +374,172 @@ func (s) TestPickFirstLeaf_TFPickerUpdate(t *testing.T) {
 		t.Fatalf("cc.WaitForPickerWithErr(%v) returned error: %v", newTfErr, err)
 	}
 }
+
+// TestPickFirst_StickyTransientFailureOnNewAddress verifies that when
+// pick_first is in sticky TransientFailure and receives a resolver update with
+// a new/disjoint address, the new SubConn reporting Connecting does not exit
+// sticky TransientFailure.
+func (s) TestPickFirst_StickyTransientFailureOnNewAddress(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	cc := testutils.NewBalancerClientConn(t)
+	bal := balancer.Get(Name).Build(cc, balancer.BuildOptions{})
+	defer bal.Close()
+
+	if err := bal.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: resolver.State{
+			Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "1.1.1.1:1"}}}},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState failed: %v", err)
+	}
+	sc1 := <-cc.NewSubConnCh
+	<-sc1.ConnectCh
+	if err := cc.WaitForConnectivityState(ctx, connectivity.Connecting); err != nil {
+		t.Fatalf("WaitForConnectivityState(Connecting) failed: %v", err)
+	}
+
+	tfErr := errors.New("connection refused")
+	sc1.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	sc1.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.TransientFailure, ConnectionError: tfErr})
+	if err := cc.WaitForConnectivityState(ctx, connectivity.TransientFailure); err != nil {
+		t.Fatalf("WaitForConnectivityState(TransientFailure) failed: %v", err)
+	}
+
+	// Send a disjoint address update while in sticky TransientFailure.
+	if err := bal.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: resolver.State{
+			Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "2.2.2.2:2"}}}},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState(new addr) failed: %v", err)
+	}
+
+	sc2 := <-cc.NewSubConnCh
+	select {
+	case <-sc2.ConnectCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Connect() on sc2")
+	}
+
+	// Delivering Connecting on the new SubConn must NOT exit sticky-TF.
+	sc2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	select {
+	case st := <-cc.NewStateCh:
+		t.Fatalf("unexpected state update %v while in sticky TransientFailure", st)
+	case <-time.After(defaultTestShortTimeout):
+	}
+
+	// Once sc2 becomes Ready, pick_first must exit sticky-TF to Ready.
+	sc2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	if err := cc.WaitForConnectivityState(ctx, connectivity.Ready); err != nil {
+		t.Fatalf("WaitForConnectivityState(Ready) failed: %v", err)
+	}
+}
+
+type healthCapturingCC struct {
+	*testutils.BalancerClientConn
+	hlCh chan func(balancer.SubConnState)
+}
+
+type healthCapturingSC struct {
+	*testutils.TestSubConn
+	hlCh chan func(balancer.SubConnState)
+}
+
+func (c *healthCapturingCC) NewSubConn(addrs []resolver.Address, opts balancer.NewSubConnOptions) (balancer.SubConn, error) {
+	sc, err := c.BalancerClientConn.NewSubConn(addrs, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &healthCapturingSC{TestSubConn: sc.(*testutils.TestSubConn), hlCh: c.hlCh}, nil
+}
+
+func (s *healthCapturingSC) RegisterHealthListener(listener func(balancer.SubConnState)) {
+	s.hlCh <- listener
+}
+
+// TestPickFirst_StickyTransientFailureHealthUnhealthyReplacement verifies that
+// replacing a raw-READY SubConn whose health listener reported
+// TransientFailure keeps pick_first in sticky TransientFailure and proactively
+// connects to the replacement address.
+func (s) TestPickFirst_StickyTransientFailureHealthUnhealthyReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	baseCC := testutils.NewBalancerClientConn(t)
+	cc := &healthCapturingCC{
+		BalancerClientConn: baseCC,
+		hlCh:               make(chan func(balancer.SubConnState), 2),
+	}
+	bal := balancer.Get(Name).Build(cc, balancer.BuildOptions{})
+	defer bal.Close()
+
+	if err := bal.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: EnableHealthListener(resolver.State{
+			Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "1.1.1.1:1"}}}},
+		}),
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState failed: %v", err)
+	}
+
+	sc1 := <-cc.NewSubConnCh
+	<-sc1.ConnectCh
+	if err := cc.WaitForConnectivityState(ctx, connectivity.Connecting); err != nil {
+		t.Fatalf("WaitForConnectivityState(Connecting) failed: %v", err)
+	}
+
+	// SubConn becomes raw READY, registers health listener, and health listener
+	// reports TransientFailure.
+	sc1.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	var hl1 func(balancer.SubConnState)
+	select {
+	case hl1 = <-cc.hlCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for health listener registration on sc1")
+	}
+	hl1(balancer.SubConnState{
+		ConnectivityState: connectivity.TransientFailure,
+		ConnectionError:   errors.New("unhealthy"),
+	})
+	if err := cc.WaitForConnectivityState(ctx, connectivity.TransientFailure); err != nil {
+		t.Fatalf("WaitForConnectivityState(TransientFailure) failed: %v", err)
+	}
+
+	// Replace sc1 with a disjoint address while raw state is READY and balancer
+	// state is TransientFailure; balancer must stay in TransientFailure and
+	// proactively connect to sc2.
+	if err := bal.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: EnableHealthListener(resolver.State{
+			Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "2.2.2.2:2"}}}},
+		}),
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState(replacement) failed: %v", err)
+	}
+
+	sc2 := <-cc.NewSubConnCh
+	select {
+	case <-sc2.ConnectCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Connect() on sc2")
+	}
+	sc2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+
+	select {
+	case st := <-cc.NewStateCh:
+		t.Fatalf("unexpected state update %v when replacing raw-READY health-TF SubConn", st)
+	case <-time.After(defaultTestShortTimeout):
+	}
+
+	// Once sc2 becomes raw READY and health READY, pick_first exits sticky-TF.
+	sc2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	var hl2 func(balancer.SubConnState)
+	select {
+	case hl2 = <-cc.hlCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for health listener registration on sc2")
+	}
+	hl2(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	if err := cc.WaitForConnectivityState(ctx, connectivity.Ready); err != nil {
+		t.Fatalf("WaitForConnectivityState(Ready) failed: %v", err)
+	}
+}
