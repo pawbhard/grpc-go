@@ -1531,3 +1531,160 @@ func (s) TestSubConnShutdownRemovesFromEndpointMap(t *testing.T) {
 		<-time.After(time.Millisecond)
 	}
 }
+
+// TestDeletedEjectedEndpointDecrementsCount verifies that removing an ejected
+// endpoint in UpdateClientConnState decrements numEndpointsEjected so
+// MaxEjectionPercent does not permanently block future ejections, and that
+// removing a non-ejected endpoint does not underflow numEndpointsEjected.
+func (s) TestDeletedEjectedEndpointDecrementsCount(t *testing.T) {
+	origAfterFunc := afterFunc
+	afterFunc = func(time.Duration, func()) *time.Timer { return nil }
+	defer func() { afterFunc = origAfterFunc }()
+
+	var scw1, scw2, scw3 balancer.SubConn
+	stub.Register(t.Name(), stub.BalancerFuncs{
+		UpdateClientConnState: func(bd *stub.BalancerData, ccs balancer.ClientConnState) error {
+			for _, ep := range ccs.ResolverState.Endpoints {
+				addr := ep.Addresses[0].Addr
+				switch addr {
+				case "address1":
+					if scw1 == nil {
+						var err error
+						scw1, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: addr}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+						if err != nil {
+							t.Errorf("NewSubConn(%s) failed: %v", addr, err)
+						}
+					}
+				case "address2":
+					if scw2 == nil {
+						var err error
+						scw2, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: addr}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+						if err != nil {
+							t.Errorf("NewSubConn(%s) failed: %v", addr, err)
+						}
+					}
+				case "address3":
+					if scw3 == nil {
+						var err error
+						scw3, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: addr}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+						if err != nil {
+							t.Errorf("NewSubConn(%s) failed: %v", addr, err)
+						}
+					}
+				}
+			}
+			return nil
+		},
+	})
+
+	od, tcc, cleanup := setup(t)
+	defer cleanup()
+
+	ep1 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address1"}}}
+	ep2 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address2"}}}
+	ep3 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address3"}}}
+	cfg := &LBConfig{
+		Interval:           math.MaxInt64,
+		BaseEjectionTime:   iserviceconfig.Duration(30 * time.Second),
+		MaxEjectionTime:    iserviceconfig.Duration(300 * time.Second),
+		MaxEjectionPercent: 50,
+		FailurePercentageEjection: &FailurePercentageEjection{
+			Threshold:             50,
+			EnforcementPercentage: 100,
+			MinimumHosts:          1,
+			RequestVolume:         3,
+		},
+		ChildPolicy: &iserviceconfig.BalancerConfig{
+			Name:   t.Name(),
+			Config: emptyChildConfig{},
+		},
+	}
+
+	od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep1, ep2}},
+		BalancerConfig: cfg,
+	})
+	od.UpdateState(balancer.State{
+		ConnectivityState: connectivity.Ready,
+		Picker:            &rrPicker{scs: []balancer.SubConn{scw1, scw2}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	var picker balancer.Picker
+	select {
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for picker update")
+	case picker = <-tcc.NewPickerCh:
+	}
+
+	tmr := stats.NewTestMetricsRecorder()
+	od.metricsRecorder = tmr
+
+	// Eject ep1 (1 of 2 endpoints ejected == 50% == MaxEjectionPercent).
+	pi1, err := picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatalf("picker.Pick() failed: %v", err)
+	}
+	pi2, err := picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatalf("picker.Pick() failed: %v", err)
+	}
+	for range 5 {
+		pi1.Done(balancer.DoneInfo{Err: errors.New("rpc error")})
+		pi2.Done(balancer.DoneInfo{})
+	}
+	od.intervalTimerAlgorithm()
+
+	od.mu.Lock()
+	if od.numEndpointsEjected != 1 {
+		od.mu.Unlock()
+		t.Fatalf("numEndpointsEjected after ejecting ep1 = %d, want 1", od.numEndpointsEjected)
+	}
+	od.mu.Unlock()
+
+	// Replace ejected ep1 with ep3; numEndpointsEjected must drop to 0.
+	od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep2, ep3}},
+		BalancerConfig: cfg,
+	})
+	od.mu.Lock()
+	if od.numEndpointsEjected != 0 {
+		od.mu.Unlock()
+		t.Fatalf("numEndpointsEjected after deleting ejected ep1 = %d, want 0", od.numEndpointsEjected)
+	}
+	od.mu.Unlock()
+
+	// Failing ep2 must now be ejected (not blocked by a leaked MaxEjectionPercent count).
+	for range 5 {
+		pi2.Done(balancer.DoneInfo{Err: errors.New("rpc error")})
+	}
+	od.intervalTimerAlgorithm()
+
+	od.mu.Lock()
+	if od.numEndpointsEjected != 1 {
+		od.mu.Unlock()
+		t.Fatalf("numEndpointsEjected after ejecting ep2 = %d, want 1", od.numEndpointsEjected)
+	}
+	ep2Info, _ := od.endpoints.Get(ep2)
+	if ep2Info.latestEjectionTimestamp.IsZero() {
+		od.mu.Unlock()
+		t.Fatalf("expected ep2 to be ejected after replacing ejected ep1")
+	}
+	od.mu.Unlock()
+	if got, _ := tmr.Metric("grpc.lb.outlier_detection.ejections_unenforced"); got != 0 {
+		t.Fatalf("ejections_unenforced = %v, want 0", got)
+	}
+
+	// Deleting a non-ejected endpoint (ep3) must not underflow numEndpointsEjected.
+	od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep2}},
+		BalancerConfig: cfg,
+	})
+	od.mu.Lock()
+	if od.numEndpointsEjected != 1 {
+		od.mu.Unlock()
+		t.Fatalf("numEndpointsEjected after deleting non-ejected ep3 = %d, want 1", od.numEndpointsEjected)
+	}
+	od.mu.Unlock()
+}

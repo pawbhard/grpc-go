@@ -326,8 +326,11 @@ func (b *outlierDetectionBalancer) UpdateClientConnState(s balancer.ClientConnSt
 		}
 	}
 
-	for ep := range b.endpoints.All() {
+	for ep, epInfo := range b.endpoints.All() {
 		if _, ok := newEndpoints.Get(ep); !ok {
+			if !epInfo.latestEjectionTimestamp.IsZero() {
+				b.numEndpointsEjected--
+			}
 			b.endpoints.Delete(ep)
 		}
 	}
