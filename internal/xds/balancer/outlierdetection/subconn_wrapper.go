@@ -119,6 +119,7 @@ func (scw *subConnWrapper) RegisterHealthListener(listener func(balancer.SubConn
 			state: scs,
 		})
 	})
+	scw.scUpdateCh.Put(&scHealthListenerUpdate{scw: scw})
 }
 
 // updateSubConnHealthState stores the latest health state for unejection and
@@ -144,6 +145,7 @@ func (scw *subConnWrapper) updateSubConnConnectivityState(scs balancer.SubConnSt
 }
 
 func (scw *subConnWrapper) clearHealthListener() {
+	scw.latestHealthState = balancer.SubConnState{ConnectivityState: connectivity.Connecting}
 	scw.mu.Lock()
 	defer scw.mu.Unlock()
 	scw.healthListener = nil
@@ -165,6 +167,18 @@ func (scw *subConnWrapper) handleEjection() {
 	defer scw.mu.Unlock()
 	if scw.healthListener != nil {
 		scw.healthListener(stateToUpdate)
+	}
+}
+
+func (scw *subConnWrapper) handleHealthListenerUpdate() {
+	if !scw.ejected {
+		return
+	}
+	scw.mu.Lock()
+	hl := scw.healthListener
+	scw.mu.Unlock()
+	if hl != nil {
+		hl(balancer.SubConnState{ConnectivityState: connectivity.TransientFailure})
 	}
 }
 

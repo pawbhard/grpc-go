@@ -32,6 +32,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/balancer/pickfirst"
 	"google.golang.org/grpc/balancer/weightedroundrobin"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -1529,5 +1530,200 @@ func (s) TestSubConnShutdownRemovesFromEndpointMap(t *testing.T) {
 		}
 		od.mu.Unlock()
 		<-time.After(time.Millisecond)
+	}
+}
+
+// TestHealthListenerOnEjectedSubConn verifies that:
+//  1. When an already-ejected SubConn reconnects (READY -> IDLE -> CONNECTING
+//     -> READY) under pick_first, RegisterHealthListener delivers
+//     TRANSIENT_FAILURE without deadlocking so pick_first does not stall in
+//     CONNECTING.
+//  2. clearHealthListener resets latestHealthState to CONNECTING so unejecting
+//     after reconnect (before a fresh underlying health update arrives) does
+//     not replay stale READY from the previous connection.
+//  3. Registering a health listener on a new SubConn created for an
+//     already-ejected endpoint delivers TRANSIENT_FAILURE.
+func (s) TestHealthListenerOnEjectedSubConn(t *testing.T) {
+	origAfterFunc := afterFunc
+	afterFunc = func(time.Duration, func()) *time.Timer { return nil }
+	defer func() { afterFunc = origAfterFunc }()
+
+	od, tcc, cleanup := setup(t)
+	defer cleanup()
+
+	ep := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address1"}}}
+	cfg := &LBConfig{
+		Interval:           math.MaxInt64,
+		BaseEjectionTime:   iserviceconfig.Duration(30 * time.Second),
+		MaxEjectionTime:    iserviceconfig.Duration(300 * time.Second),
+		MaxEjectionPercent: 100,
+		FailurePercentageEjection: &FailurePercentageEjection{
+			Threshold:             50,
+			EnforcementPercentage: 100,
+			MinimumHosts:          1,
+			RequestVolume:         1,
+		},
+		ChildPolicy: &iserviceconfig.BalancerConfig{
+			Name: pickfirst.Name,
+		},
+	}
+	if err := od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  pickfirst.EnableHealthListener(resolver.State{Endpoints: []resolver.Endpoint{ep}}),
+		BalancerConfig: cfg,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	var sc *testutils.TestSubConn
+	select {
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for NewSubConn")
+	case sc = <-tcc.NewSubConnCh:
+	}
+	<-sc.ConnectCh
+
+	od.mu.Lock()
+	epInfo, _ := od.endpoints.Get(ep)
+	scw := epInfo.sws[0]
+	od.mu.Unlock()
+
+	waitForState := func(ctx context.Context, want connectivity.State) {
+		t.Helper()
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for state %v", want)
+			case st := <-tcc.NewStateCh:
+				if st == want {
+					return
+				}
+			}
+		}
+	}
+
+	waitForReadyPick := func(ctx context.Context) balancer.PickResult {
+		t.Helper()
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for READY picker")
+			case p := <-tcc.NewPickerCh:
+				if pr, err := p.Pick(balancer.PickInfo{}); err == nil {
+					return pr
+				}
+			}
+		}
+	}
+
+	// Bring SubConn to raw READY so pick_first registers its health listener,
+	// then deliver initial health READY.
+	od.updateSubConnState(scw, balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	waitForState(ctx, connectivity.Connecting)
+	od.updateSubConnState(scw, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	// Wait until pick_first has registered its health listener on scw.
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for pick_first to register health listener")
+		default:
+		}
+		scw.mu.Lock()
+		registered := scw.healthListener != nil
+		scw.mu.Unlock()
+		if registered {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	od.scUpdateCh.Put(&scHealthUpdate{
+		scw:   scw,
+		state: balancer.SubConnState{ConnectivityState: connectivity.Ready},
+	})
+	waitForState(ctx, connectivity.Ready)
+	pi := waitForReadyPick(ctx)
+
+	// Record failures and eject ep.
+	for range 3 {
+		pi.Done(balancer.DoneInfo{Err: errors.New("rpc error")})
+	}
+	od.intervalTimerAlgorithm()
+	waitForState(ctx, connectivity.TransientFailure)
+
+	// Bounce the ejected SubConn: READY -> IDLE -> CONNECTING -> READY.
+	// pick_first re-registers its health listener on raw READY; outlier
+	// detection must deliver TRANSIENT_FAILURE without deadlocking.
+	od.updateSubConnState(scw, balancer.SubConnState{ConnectivityState: connectivity.Idle})
+	od.updateSubConnState(scw, balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	od.updateSubConnState(scw, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+
+	// Wait for pick_first to report TransientFailure after reconnecting (must
+	// not stay stuck in Connecting).
+	waitForState(ctx, connectivity.TransientFailure)
+
+	// Uneject the SubConn before any underlying health update arrives on the
+	// new connection. Because clearHealthListener reset latestHealthState to
+	// Connecting, pick_first must move to Connecting and NOT replay stale Ready.
+	origNow := now
+	defer func() { now = origNow }()
+	now = func() time.Time { return time.Now().Add(time.Second * 100) }
+	od.intervalTimerAlgorithm()
+
+	select {
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Connecting after unejection")
+	case st := <-tcc.NewStateCh:
+		if st != connectivity.Connecting {
+			t.Fatalf("state after unejecting reconnected SubConn before fresh health update = %v, want %v", st, connectivity.Connecting)
+		}
+	}
+
+	// Re-eject ep, then create a new SubConn for the already-ejected endpoint
+	// and verify registering a health listener on it delivers TransientFailure.
+	od.scUpdateCh.Put(&scHealthUpdate{
+		scw:   scw,
+		state: balancer.SubConnState{ConnectivityState: connectivity.Ready},
+	})
+	waitForState(ctx, connectivity.Ready)
+	pi = waitForReadyPick(ctx)
+	for range 3 {
+		pi.Done(balancer.DoneInfo{Err: errors.New("rpc error")})
+	}
+	now = origNow
+	od.intervalTimerAlgorithm()
+	waitForState(ctx, connectivity.TransientFailure)
+
+	readyCh := make(chan struct{})
+	scwNewRaw, err := od.NewSubConn([]resolver.Address{{Addr: "address1"}}, balancer.NewSubConnOptions{
+		StateListener: func(scs balancer.SubConnState) {
+			if scs.ConnectivityState == connectivity.Ready {
+				close(readyCh)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("od.NewSubConn failed: %v", err)
+	}
+	scwNew := scwNewRaw.(*subConnWrapper)
+	od.updateSubConnState(scwNew, balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	select {
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for second SubConn READY")
+	case <-readyCh:
+	}
+
+	hlStateCh := make(chan balancer.SubConnState, 1)
+	scwNew.RegisterHealthListener(func(scs balancer.SubConnState) {
+		hlStateCh <- scs
+	})
+	select {
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for TransientFailure on health listener of newly created SubConn for ejected endpoint")
+	case st := <-hlStateCh:
+		if st.ConnectivityState != connectivity.TransientFailure {
+			t.Fatalf("health listener received %v, want %v", st.ConnectivityState, connectivity.TransientFailure)
+		}
 	}
 }

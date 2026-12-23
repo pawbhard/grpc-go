@@ -177,6 +177,10 @@ type scHealthUpdate struct {
 	state balancer.SubConnState
 }
 
+type scHealthListenerUpdate struct {
+	scw *subConnWrapper
+}
+
 type outlierDetectionBalancer struct {
 	balancer.ClientConn
 	// These fields are safe to be accessed without holding any mutex because
@@ -550,6 +554,10 @@ func (b *outlierDetectionBalancer) handleSubConnHealthUpdate(u *scHealthUpdate) 
 	b.child.updateSubConnHealthState(u.scw, u.state)
 }
 
+func (b *outlierDetectionBalancer) handleHealthListenerUpdate(u *scHealthListenerUpdate) {
+	b.child.handleHealthListenerUpdate(u.scw)
+}
+
 // handleEjectedUpdate handles any SubConns that get ejected/unejected, and
 // forwards the appropriate corresponding subConnState to the child policy.
 func (b *outlierDetectionBalancer) handleEjectedUpdate(u *ejectionUpdate) {
@@ -628,6 +636,8 @@ func (b *outlierDetectionBalancer) run() {
 				b.handleEjectedUpdate(u)
 			case *scHealthUpdate:
 				b.handleSubConnHealthUpdate(u)
+			case *scHealthListenerUpdate:
+				b.handleHealthListenerUpdate(u)
 			}
 		case update, ok := <-b.pickerUpdateCh.Get():
 			if !ok {
@@ -887,6 +897,12 @@ func (sbw *synchronizingBalancerWrapper) handleEjectionUpdate(u *ejectionUpdate)
 	} else {
 		u.scw.handleUnejection()
 	}
+}
+
+func (sbw *synchronizingBalancerWrapper) handleHealthListenerUpdate(scw *subConnWrapper) {
+	sbw.mu.Lock()
+	defer sbw.mu.Unlock()
+	scw.handleHealthListenerUpdate()
 }
 
 // endpointInfo contains the runtime information about an endpoint that pertains
