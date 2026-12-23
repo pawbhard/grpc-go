@@ -347,6 +347,7 @@ func (b *outlierDetectionBalancer) UpdateClientConnState(s balancer.ClientConnSt
 
 	if b.intervalTimer != nil {
 		b.intervalTimer.Stop()
+		b.intervalTimer = nil
 	}
 
 	if b.noopConfig() {
@@ -401,6 +402,7 @@ func (b *outlierDetectionBalancer) Close() {
 	defer b.mu.Unlock()
 	if b.intervalTimer != nil {
 		b.intervalTimer.Stop()
+		b.intervalTimer = nil
 	}
 }
 
@@ -655,6 +657,9 @@ func (b *outlierDetectionBalancer) run() {
 func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed.HasFired() || b.cfg == nil || b.noopConfig() {
+		return
+	}
 	b.timerStartTime = time.Now()
 
 	for _, epInfo := range b.endpoints.All() {

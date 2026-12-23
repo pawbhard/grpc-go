@@ -1531,3 +1531,117 @@ func (s) TestSubConnShutdownRemovesFromEndpointMap(t *testing.T) {
 		<-time.After(time.Millisecond)
 	}
 }
+
+// TestIntervalTimerDoesNotRearmAfterClose verifies that if an interval timer
+// callback races with Close() (or a switch to a noop config), it does not
+// execute post-close or re-arm a new repeating timer.
+func (s) TestIntervalTimerDoesNotRearmAfterClose(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		timerCalls int
+		lastCb     func()
+	)
+	origAfterFunc := afterFunc
+	afterFunc = func(_ time.Duration, f func()) *time.Timer {
+		mu.Lock()
+		timerCalls++
+		lastCb = f
+		mu.Unlock()
+		timer := time.NewTimer(time.Hour)
+		t.Cleanup(func() { timer.Stop() })
+		return timer
+	}
+	defer func() { afterFunc = origAfterFunc }()
+
+	stub.Register(t.Name(), stub.BalancerFuncs{})
+	od, _, cleanup := setup(t)
+	closed := false
+	defer func() {
+		if !closed {
+			cleanup()
+		}
+	}()
+
+	cfg := &LBConfig{
+		Interval:           iserviceconfig.Duration(10 * time.Second),
+		BaseEjectionTime:   iserviceconfig.Duration(30 * time.Second),
+		MaxEjectionTime:    iserviceconfig.Duration(300 * time.Second),
+		MaxEjectionPercent: 10,
+		FailurePercentageEjection: &FailurePercentageEjection{
+			Threshold:             50,
+			EnforcementPercentage: 100,
+			MinimumHosts:          1,
+			RequestVolume:         1,
+		},
+		ChildPolicy: &iserviceconfig.BalancerConfig{
+			Name:   t.Name(),
+			Config: emptyChildConfig{},
+		},
+	}
+
+	ep := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address1"}}}
+	if err := od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep}},
+		BalancerConfig: cfg,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState failed: %v", err)
+	}
+
+	mu.Lock()
+	if timerCalls != 1 || lastCb == nil {
+		mu.Unlock()
+		t.Fatalf("after initial config: timerCalls = %d, lastCb nil = %v; want 1 and false", timerCalls, lastCb == nil)
+	}
+	cb := lastCb
+	mu.Unlock()
+
+	// Switch to noop config and invoke the stale captured timer callback
+	// (simulating a timer firing concurrently with the noop config update).
+	noopCfg := &LBConfig{
+		Interval:           iserviceconfig.Duration(10 * time.Second),
+		BaseEjectionTime:   iserviceconfig.Duration(30 * time.Second),
+		MaxEjectionTime:    iserviceconfig.Duration(300 * time.Second),
+		MaxEjectionPercent: 10,
+		ChildPolicy: &iserviceconfig.BalancerConfig{
+			Name:   t.Name(),
+			Config: emptyChildConfig{},
+		},
+	}
+	if err := od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep}},
+		BalancerConfig: noopCfg,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState(noop) failed: %v", err)
+	}
+	cb()
+	mu.Lock()
+	if timerCalls != 1 {
+		mu.Unlock()
+		t.Fatalf("after stale callback on noop config: timerCalls = %d, want 1", timerCalls)
+	}
+	mu.Unlock()
+
+	// Re-enable active config, then close the balancer and invoke the captured
+	// timer callback (simulating a timer firing concurrently with Close()).
+	if err := od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState:  resolver.State{Endpoints: []resolver.Endpoint{ep}},
+		BalancerConfig: cfg,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState(active) failed: %v", err)
+	}
+	mu.Lock()
+	cb = lastCb
+	callsBeforeClose := timerCalls
+	mu.Unlock()
+
+	cleanup()
+	closed = true
+	cb()
+
+	mu.Lock()
+	gotCalls := timerCalls
+	mu.Unlock()
+	if gotCalls != callsBeforeClose {
+		t.Fatalf("after Close() + racing timer callback: timerCalls = %d, want %d (timer re-armed after Close)", gotCalls, callsBeforeClose)
+	}
+}
