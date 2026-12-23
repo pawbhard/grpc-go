@@ -645,6 +645,42 @@ func (s) TestResetConnectBackoff(t *testing.T) {
 	}
 }
 
+func (s) TestResetConnectBackoffConcurrent(t *testing.T) {
+	r := manual.NewBuilderWithScheme("whatever")
+	dialer := func(context.Context, string) (net.Conn, error) {
+		return nil, errors.New("failed to fake dial")
+	}
+	cc, err := NewClient(r.Scheme()+":///test.server", WithTransportCredentials(insecure.NewCredentials()), WithResolvers(r), WithContextDialer(dialer), withBackoff(backoffForever{}))
+	if err != nil {
+		t.Fatalf("grpc.NewClient() failed with error: %v, want: nil", err)
+	}
+	defer cc.Close()
+	cc.Connect()
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				cc.ResetConnectBackoff()
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		r.UpdateState(resolver.State{
+			Endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: fmt.Sprintf("addr-%d", i)}}}},
+		})
+	}
+	close(done)
+	wg.Wait()
+}
+
 func (s) TestBackoffCancel(t *testing.T) {
 	dialStrCh := make(chan string)
 	cc, err := NewClient("passthrough:///", WithTransportCredentials(insecure.NewCredentials()), WithDialer(func(t string, _ time.Duration) (net.Conn, error) {

@@ -1225,10 +1225,13 @@ func (cc *ClientConn) resolveNowLocked(o resolver.ResolveNowOptions) {
 // Notice: This API is EXPERIMENTAL and may be changed or removed in a
 // later release.
 func (cc *ClientConn) ResetConnectBackoff() {
-	cc.mu.Lock()
-	conns := cc.conns
-	cc.mu.Unlock()
-	for ac := range conns {
+	cc.mu.RLock()
+	conns := make([]*addrConn, 0, len(cc.conns))
+	for ac := range cc.conns {
+		conns = append(conns, ac)
+	}
+	cc.mu.RUnlock()
+	for _, ac := range conns {
 		ac.resetConnectBackoff()
 	}
 }
