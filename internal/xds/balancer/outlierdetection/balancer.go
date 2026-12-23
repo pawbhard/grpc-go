@@ -696,12 +696,15 @@ func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 }
 
 // endpointsWithAtLeastRequestVolume returns a slice of endpoint information of
-// all endpoints with at least request volume passed in.
+// all non-ejected endpoints with at least request volume passed in.
 //
 // Caller must hold b.mu.
 func (b *outlierDetectionBalancer) endpointsWithAtLeastRequestVolume(requestVolume uint32) []*endpointInfo {
 	var endpoints []*endpointInfo
 	for _, epInfo := range b.endpoints.All() {
+		if !epInfo.latestEjectionTimestamp.IsZero() {
+			continue
+		}
 		bucket1 := epInfo.callCounter.inactiveBucket
 		rv := bucket1.numSuccesses + bucket1.numFailures
 		if rv >= requestVolume {
@@ -804,6 +807,9 @@ func (b *outlierDetectionBalancer) failurePercentageAlgorithm() {
 
 // Caller must hold b.mu.
 func (b *outlierDetectionBalancer) ejectEndpoint(epInfo *endpointInfo, detectionMethod string) {
+	if !epInfo.latestEjectionTimestamp.IsZero() {
+		return
+	}
 	b.numEndpointsEjected++
 	epInfo.latestEjectionTimestamp = b.timerStartTime
 	epInfo.ejectionTimeMultiplier++

@@ -1531,3 +1531,152 @@ func (s) TestSubConnShutdownRemovesFromEndpointMap(t *testing.T) {
 		<-time.After(time.Millisecond)
 	}
 }
+
+// TestNoDoubleEjection verifies that already-ejected endpoints are skipped by
+// both SuccessRate and FailurePercentage algorithms:
+//  1. Same-sweep SR + FP does not eject the same endpoint twice or leak
+//     numEndpointsEjected after unejection.
+//  2. Late-finishing in-flight RPCs on an already-ejected endpoint do not
+//     re-eject it on subsequent sweeps.
+func (s) TestNoDoubleEjection(t *testing.T) {
+	origAfterFunc := afterFunc
+	afterFunc = func(time.Duration, func()) *time.Timer { return nil }
+	defer func() { afterFunc = origAfterFunc }()
+
+	var scw1, scw2, scw3 balancer.SubConn
+	stub.Register(t.Name(), stub.BalancerFuncs{
+		UpdateClientConnState: func(bd *stub.BalancerData, _ balancer.ClientConnState) error {
+			if scw1 != nil {
+				return nil
+			}
+			var err error
+			scw1, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: "address1"}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+			if err != nil {
+				t.Errorf("NewSubConn(address1) failed: %v", err)
+			}
+			scw2, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: "address2"}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+			if err != nil {
+				t.Errorf("NewSubConn(address2) failed: %v", err)
+			}
+			scw3, err = bd.ClientConn.NewSubConn([]resolver.Address{{Addr: "address3"}}, balancer.NewSubConnOptions{StateListener: func(balancer.SubConnState) {}})
+			if err != nil {
+				t.Errorf("NewSubConn(address3) failed: %v", err)
+			}
+			return nil
+		},
+	})
+
+	od, tcc, cleanup := setup(t)
+	defer cleanup()
+
+	ep1 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address1"}}}
+	ep2 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address2"}}}
+	ep3 := resolver.Endpoint{Addresses: []resolver.Address{{Addr: "address3"}}}
+	od.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: resolver.State{Endpoints: []resolver.Endpoint{ep1, ep2, ep3}},
+		BalancerConfig: &LBConfig{
+			Interval:           math.MaxInt64,
+			BaseEjectionTime:   iserviceconfig.Duration(30 * time.Second),
+			MaxEjectionTime:    iserviceconfig.Duration(300 * time.Second),
+			MaxEjectionPercent: 100,
+			SuccessRateEjection: &SuccessRateEjection{
+				StdevFactor:           500,
+				EnforcementPercentage: 100,
+				MinimumHosts:          2,
+				RequestVolume:         3,
+			},
+			FailurePercentageEjection: &FailurePercentageEjection{
+				Threshold:             50,
+				EnforcementPercentage: 100,
+				MinimumHosts:          1,
+				RequestVolume:         3,
+			},
+			ChildPolicy: &iserviceconfig.BalancerConfig{
+				Name:   t.Name(),
+				Config: emptyChildConfig{},
+			},
+		},
+	})
+
+	od.UpdateState(balancer.State{
+		ConnectivityState: connectivity.Ready,
+		Picker:            &rrPicker{scs: []balancer.SubConn{scw1, scw2, scw3}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	var picker balancer.Picker
+	select {
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for picker update")
+	case picker = <-tcc.NewPickerCh:
+	}
+
+	tmr := stats.NewTestMetricsRecorder()
+	od.metricsRecorder = tmr
+
+	// Pick handles for all 3 endpoints; keep pi3 to also simulate late-finishing
+	// in-flight RPCs completing after ep3 is ejected.
+	pi1, err := picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatalf("picker.Pick() failed: %v", err)
+	}
+	pi2, err := picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatalf("picker.Pick() failed: %v", err)
+	}
+	pi3, err := picker.Pick(balancer.PickInfo{})
+	if err != nil {
+		t.Fatalf("picker.Pick() failed: %v", err)
+	}
+
+	for range 5 {
+		pi1.Done(balancer.DoneInfo{})
+		pi2.Done(balancer.DoneInfo{})
+		pi3.Done(balancer.DoneInfo{Err: errors.New("rpc error")})
+	}
+
+	// First sweep: SR ejects ep3; FP must skip it in the same sweep.
+	od.intervalTimerAlgorithm()
+
+	checkState := func(step string, wantEjected int, wantMultiplier int64, wantEnforced float64) {
+		t.Helper()
+		od.mu.Lock()
+		gotEjected := od.numEndpointsEjected
+		ep3Info, _ := od.endpoints.Get(ep3)
+		gotMultiplier := ep3Info.ejectionTimeMultiplier
+		od.mu.Unlock()
+		if gotEjected != wantEjected {
+			t.Fatalf("%s: numEndpointsEjected = %d, want %d", step, gotEjected, wantEjected)
+		}
+		if gotMultiplier != wantMultiplier {
+			t.Fatalf("%s: ep3 ejectionTimeMultiplier = %d, want %d", step, gotMultiplier, wantMultiplier)
+		}
+		if got, _ := tmr.Metric("grpc.lb.outlier_detection.ejections_enforced"); got != wantEnforced {
+			t.Fatalf("%s: ejections_enforced = %v, want %v", step, got, wantEnforced)
+		}
+		if got, _ := tmr.Metric("grpc.lb.outlier_detection.ejections_unenforced"); got != 0 {
+			t.Fatalf("%s: ejections_unenforced = %v, want 0", step, got)
+		}
+	}
+
+	checkState("after first sweep (SR+FP)", 1, 1, 1)
+
+	// Simulate late-finishing in-flight RPC failures on already-ejected ep3 and
+	// run a second sweep before BaseEjectionTime elapses.
+	for range 5 {
+		pi1.Done(balancer.DoneInfo{})
+		pi2.Done(balancer.DoneInfo{})
+		pi3.Done(balancer.DoneInfo{Err: errors.New("late in-flight error")})
+	}
+	od.intervalTimerAlgorithm()
+	checkState("after second sweep with late RPCs", 1, 1, 1)
+
+	// Advance time past BaseEjectionTime; ep3 should uneject and
+	// numEndpointsEjected must return to 0 with no leak.
+	origNow := now
+	defer func() { now = origNow }()
+	now = func() time.Time { return time.Now().Add(time.Second * 100) }
+	od.intervalTimerAlgorithm()
+	checkState("after unejection", 0, 1, 1)
+}
