@@ -253,9 +253,19 @@ func (es *endpointSharding) updateStateLocked() {
 
 	childStates := make([]ChildState, 0, es.endpoints.Len())
 	for _, epState := range es.endpoints.All() {
+		st := epState.state
+		if st.ConnectivityState == connectivity.Idle && !es.esOpts.DisableAutoReconnect {
+			// When auto-reconnect is enabled, Idle children are immediately
+			// reconnected via exitIdle(), so expose and aggregate them as
+			// Connecting with a queuing picker rather than publishing Idle.
+			st = balancer.State{
+				ConnectivityState: connectivity.Connecting,
+				Picker:            base.NewErrPicker(balancer.ErrNoSubConnAvailable),
+			}
+		}
 		childState := ChildState{
 			Endpoint: epState.endpoint,
-			State:    epState.state,
+			State:    st,
 			ExitIdle: func() { go epState.exitIdle() },
 		}
 		childStates = append(childStates, childState)
