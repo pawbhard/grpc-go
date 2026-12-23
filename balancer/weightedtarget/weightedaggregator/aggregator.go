@@ -40,11 +40,7 @@ import (
 type weightedPickerState struct {
 	weight uint32
 	state  balancer.State
-	// stateToAggregate is the connectivity state used only for state
-	// aggregation. It could be different from state.ConnectivityState. For
-	// example when a sub-balancer transitions from TransientFailure to
-	// connecting, state.ConnectivityState is Connecting, but stateToAggregate
-	// is still TransientFailure.
+	// stateToAggregate is the connectivity state used for state aggregation.
 	stateToAggregate connectivity.State
 }
 
@@ -201,14 +197,16 @@ func (wbsa *Aggregator) UpdateState(id string, newState balancer.State) {
 		return
 	}
 
-	if !(state.state.ConnectivityState == connectivity.TransientFailure && newState.ConnectivityState == connectivity.Connecting) {
-		// If old state is TransientFailure, and new state is Connecting, don't
-		// update the state, to prevent the aggregated state from being always
-		// CONNECTING. Otherwise, stateToAggregate is the same as
-		// state.ConnectivityState.
-		wbsa.csEvltr.RecordTransition(state.stateToAggregate, newState.ConnectivityState)
-		state.stateToAggregate = newState.ConnectivityState
+	if state.stateToAggregate == connectivity.TransientFailure &&
+		(newState.ConnectivityState == connectivity.Connecting || newState.ConnectivityState == connectivity.Idle) {
+		// Once a sub-balancer enters TransientFailure, ignore subsequent
+		// Connecting and Idle updates so the aggregated state stays in sticky
+		// TransientFailure and the failing picker is not overwritten with a
+		// queuing picker.
+		return
 	}
+	wbsa.csEvltr.RecordTransition(state.stateToAggregate, newState.ConnectivityState)
+	state.stateToAggregate = newState.ConnectivityState
 	state.state = newState
 
 	wbsa.buildAndUpdateLocked()
